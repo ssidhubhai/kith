@@ -277,37 +277,44 @@ export async function verifySupabaseConnection(
   let permissionError: string | null = null;
   let networkError: string | null = null;
 
-  for (const table of requiredTables) {
-    try {
-      const selectCol = table === 'conversation_members' ? 'conversation_id' : 'id';
-      const { error } = await testClient.from(table).select(selectCol).limit(1);
-      if (error) {
-        // Table missing error codes (42P01 in Postgres or message match)
-        if (
-          error.code === '42P01' ||
-          error.code === 'PGRST116' ||
-          error.message?.toLowerCase().includes('does not exist') ||
-          error.message?.toLowerCase().includes('relation')
-        ) {
-          missingTables.push(table);
-        } else if (
-          error.code === '42501' ||
-          error.message?.toLowerCase().includes('permission denied') ||
-          error.message?.toLowerCase().includes('violates row-level security')
-        ) {
-          permissionError = `Permission denied on table "${table}". Please run the schema migration to enable anon access.`;
-        } else if (error.message?.toLowerCase().includes('failed to fetch') || error.code === 'PGRST301') {
-          networkError = `Network error or invalid credentials: ${error.message}`;
-          break;
-        } else {
-          // Other potential missing column / table error
-          missingTables.push(table);
-        }
+  const tableResults = await Promise.all(
+    requiredTables.map(async (table) => {
+      try {
+        const selectCol = table === 'conversation_members' ? 'conversation_id' : 'id';
+        const { error } = await testClient.from(table).select(selectCol).limit(1);
+        return { table, error, exception: null as string | null };
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return { table, error: null, exception: msg };
       }
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      networkError = `Connection failed: ${msg}`;
+    })
+  );
+
+  for (const { table, error, exception } of tableResults) {
+    if (exception) {
+      networkError = `Connection failed: ${exception}`;
       break;
+    }
+    if (error) {
+      if (
+        error.code === '42P01' ||
+        error.code === 'PGRST116' ||
+        error.message?.toLowerCase().includes('does not exist') ||
+        error.message?.toLowerCase().includes('relation')
+      ) {
+        missingTables.push(table);
+      } else if (
+        error.code === '42501' ||
+        error.message?.toLowerCase().includes('permission denied') ||
+        error.message?.toLowerCase().includes('violates row-level security')
+      ) {
+        permissionError = `Permission denied on table "${table}". Please run the schema migration to enable anon access.`;
+      } else if (error.message?.toLowerCase().includes('failed to fetch') || error.code === 'PGRST301') {
+        networkError = `Network error or invalid credentials: ${error.message}`;
+        break;
+      } else {
+        missingTables.push(table);
+      }
     }
   }
 

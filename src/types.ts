@@ -47,7 +47,7 @@ export interface BackendInfo {
   lastChecked?: string;
 }
 
-export type ConnectionState = BackendStatus;
+export type ConnectionState = 'connected' | 'reconnecting' | 'offline';
 
 export type ConversationType = 'group' | 'direct';
 

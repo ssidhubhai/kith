@@ -1,4 +1,4 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import {
   Reply,
   Edit2,
@@ -56,11 +56,31 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(({
   const [isEditing, setIsEditing] = useState(false);
   const [editContent, setEditContent] = useState(message.content);
   const [showDesktopActions, setShowDesktopActions] = useState(false);
+  const [showReactionPicker, setShowReactionPicker] = useState(false);
   const [showMobileActionSheet, setShowMobileActionSheet] = useState(false);
   const [showDoubleTapHeart, setShowDoubleTapHeart] = useState(false);
   const [copied, setCopied] = useState(false);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
   const [downloadedId, setDownloadedId] = useState<string | null>(null);
+  const reactionPickerRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!showReactionPicker) return;
+    const handleOutside = (e: MouseEvent) => {
+      if (reactionPickerRef.current && !reactionPickerRef.current.contains(e.target as Node)) {
+        setShowReactionPicker(false);
+      }
+    };
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowReactionPicker(false);
+    };
+    document.addEventListener('mousedown', handleOutside);
+    window.addEventListener('keydown', handleEsc);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      window.removeEventListener('keydown', handleEsc);
+    };
+  }, [showReactionPicker]);
 
   const handleDownloadAttachment = async (e: React.MouseEvent, att: Attachment) => {
     e.stopPropagation();
@@ -140,7 +160,7 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(({
     }
   };
 
-  const QUICK_REACTIONS = ['❤️', '👍', '😂', '🔥', '🎉', '💡'];
+  const QUICK_REACTIONS = ['❤️', '👍', '😂', '🔥', '🎉', '💡', '👀', '🙌'];
 
   const reactionMap = (message.reactions || []).reduce<Record<string, string[]>>((acc, r) => {
     if (!acc[r.emoji]) acc[r.emoji] = [];
@@ -469,15 +489,56 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(({
                       );
                     })}
 
-                    <button
-                      type="button"
-                      onClick={() => setShowMobileActionSheet(true)}
-                      title="Add reaction"
-                      aria-label="Add reaction to message"
-                      className="inline-flex items-center justify-center w-6 h-6 rounded-full text-[11px] border border-dashed border-[#DDD6FE] bg-white hover:bg-[#F0ECFF] text-[#8B7CF6] transition-all cursor-pointer shadow-2xs"
-                    >
-                      <Smile className="w-3.5 h-3.5" />
-                    </button>
+                    <div className="relative" ref={reactionPickerRef}>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setShowReactionPicker((prev) => !prev);
+                        }}
+                        title="Add reaction"
+                        aria-label="Add reaction to message"
+                        aria-expanded={showReactionPicker}
+                        className="inline-flex items-center justify-center w-6 h-6 rounded-full text-[11px] border border-dashed border-[#DDD6FE] bg-white hover:bg-[#F0ECFF] text-[#8B7CF6] transition-all cursor-pointer shadow-2xs"
+                      >
+                        <Smile className="w-3.5 h-3.5" />
+                      </button>
+
+                      {showReactionPicker && (
+                        <div
+                          role="menu"
+                          aria-label="Choose a reaction"
+                          className="absolute left-0 bottom-full mb-1.5 z-30 flex items-center gap-0.5 p-1 bg-white border border-[#EAE5E0] rounded-2xl shadow-lg animate-in fade-in zoom-in-95 duration-100"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          {QUICK_REACTIONS.map((emoji) => {
+                            const userReacted = Boolean(
+                              reactionMap[emoji]?.includes(currentMember.id)
+                            );
+                            return (
+                              <button
+                                key={emoji}
+                                type="button"
+                                role="menuitem"
+                                aria-label={`React with ${emoji}`}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onToggleReaction(message.id, emoji);
+                                  setShowReactionPicker(false);
+                                }}
+                                className={`w-7 h-7 flex items-center justify-center rounded-xl text-sm transition-transform hover:scale-115 cursor-pointer ${
+                                  userReacted
+                                    ? 'bg-[#F0ECFF] ring-1 ring-[#8B7CF6]'
+                                    : 'hover:bg-[#F0ECFF]'
+                                }`}
+                              >
+                                {emoji}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
                   </div>
                 )}
               </div>
@@ -505,7 +566,11 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(({
                   <button
                     key={emoji}
                     type="button"
-                    onClick={() => onToggleReaction(message.id, emoji)}
+                    aria-label={`Quick react with ${emoji}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onToggleReaction(message.id, emoji);
+                    }}
                     className="p-1 hover:bg-[#F0ECFF] rounded-lg transition-transform hover:scale-115 text-xs cursor-pointer"
                   >
                     {emoji}

@@ -4,14 +4,12 @@ import {
   Users,
   Edit2,
   Sparkles,
-  MessageSquarePlus,
   Smile,
   User,
   Trash2
 } from 'lucide-react';
-import { Conversation, Member, BackendInfo } from '../types';
+import { Conversation, Member, ConnectionState } from '../types';
 import { formatMessageTime } from '../utils/messageGrouping';
-import { getCurrentBackendInfo, subscribeToBackendInfo } from '../lib/supabaseClient';
 import { getMemberAvatarPalette } from '../utils/avatarUtils';
 import { PWAInstallButton } from './PWAInstallButton';
 
@@ -20,7 +18,10 @@ interface SidebarProps {
   activeConversationId: string;
   onSelectConversation: (convId: string) => void;
   members: Member[];
+  onlineMemberIds?: Set<string>;
   currentMember: Member;
+  connectionState?: ConnectionState;
+  isLoading?: boolean;
   onStartDirectChat: (member: Member) => void;
   onDeleteMember?: (memberId: string) => void;
   onOpenSupabaseModal: () => void;
@@ -34,27 +35,35 @@ export const Sidebar: React.FC<SidebarProps> = ({
   activeConversationId,
   onSelectConversation,
   members,
+  onlineMemberIds,
   currentMember,
+  connectionState = 'connected',
+  isLoading = false,
   onStartDirectChat,
   onDeleteMember,
-  onOpenSupabaseModal,
-  onOpenProfileModal,
-  onOpenFriendProfile
+  onOpenProfileModal
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [memberToDelete, setMemberToDelete] = useState<Member | null>(null);
 
-  const groupConversations = conversations.filter(c =>
-    c.type === 'group' &&
-    !c.title?.startsWith('__') &&
-    !c.title?.toLowerCase().includes('registry')
+  const isMemberOnline = React.useCallback(
+    (member: Member) => {
+      if (connectionState === 'offline') return false;
+      if (onlineMemberIds && onlineMemberIds.has(member.id)) return true;
+      return Boolean(member.is_online);
+    },
+    [onlineMemberIds, connectionState]
   );
-  const directConversations = conversations.filter(c => c.type === 'direct');
 
-  const filteredGroups = groupConversations.filter(c =>
-    c.title.toLowerCase().includes(searchQuery.toLowerCase())
+  const groupConversations = conversations.filter(
+    (c) =>
+      c.type === 'group' &&
+      !c.title?.startsWith('__') &&
+      !c.title?.toLowerCase().includes('registry')
   );
-  const filteredDirects = directConversations.filter(c =>
+  const directConversations = conversations.filter((c) => c.type === 'direct');
+
+  const filteredGroups = groupConversations.filter((c) =>
     c.title.toLowerCase().includes(searchQuery.toLowerCase())
   );
 
@@ -63,10 +72,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
     const currentTrimmedName = currentMember.display_name?.trim().toLowerCase() || '';
     const currentUsername = currentMember.username?.trim().toLowerCase() || '';
 
-    const rawOtherMembers = members.filter(m => {
+    const rawOtherMembers = members.filter((m) => {
       if (m.id === currentMember.id) return false;
       const mName = m.display_name?.trim().toLowerCase() || '';
-      if (currentTrimmedName && mName === currentTrimmedName) return false;
+      if (currentTrimmedName && mName === currentTrimmedName && !m.username) return false;
       const mUser = m.username?.trim().toLowerCase() || '';
       if (currentUsername && mUser && mUser === currentUsername) return false;
       return true;
@@ -74,22 +83,29 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
     const dedupeMap = new Map<string, Member>();
     for (const m of rawOtherMembers) {
-      const key = m.username ? `@${m.username.toLowerCase()}` : m.display_name.trim().toLowerCase();
+      const key = m.username
+        ? `@${m.username.toLowerCase()}`
+        : `${m.display_name.trim().toLowerCase()}::${m.id}`;
       if (!dedupeMap.has(key) && !dedupeMap.has(m.id)) {
-        dedupeMap.set(key, m);
-        dedupeMap.set(m.id, m);
+        const enriched: Member = {
+          ...m,
+          is_online: isMemberOnline(m)
+        };
+        dedupeMap.set(key, enriched);
+        dedupeMap.set(m.id, enriched);
       }
     }
     return Array.from(new Set(dedupeMap.values()));
-  }, [members, currentMember]);
+  }, [members, currentMember, isMemberOnline]);
 
-  // Memoized contacts calculation
-  const unifiedContacts = React.useMemo(() => {
+  // All unified contacts (unfiltered) so header online count matches green dots 1:1
+  const allUnifiedContacts = React.useMemo(() => {
     const unified = otherMembers.map((member) => {
-      const matchConv = directConversations.find(c =>
-        c.participant_ids?.includes(member.id) ||
-        c.title.toLowerCase() === member.display_name.toLowerCase() ||
-        (member.username && c.title.toLowerCase().includes(member.username.toLowerCase()))
+      const matchConv = directConversations.find(
+        (c) =>
+          c.participant_ids?.includes(member.id) ||
+          c.title.toLowerCase() === member.display_name.toLowerCase() ||
+          (member.username && c.title.toLowerCase().includes(member.username.toLowerCase()))
       );
 
       const lastMsg = matchConv?.last_message;
@@ -106,16 +122,19 @@ export const Sidebar: React.FC<SidebarProps> = ({
     });
 
     for (const conv of directConversations) {
-      const matchedMemberId = conv.participant_ids?.find(id => id !== currentMember.id);
-      const existing = unified.some(u => u.conversation?.id === conv.id || (matchedMemberId && u.member.id === matchedMemberId));
+      const matchedMemberId = conv.participant_ids?.find((id) => id !== currentMember.id);
+      const existing = unified.some(
+        (u) => u.conversation?.id === conv.id || (matchedMemberId && u.member.id === matchedMemberId)
+      );
       if (!existing) {
+        const synthId = matchedMemberId || conv.id;
         const synthMember: Member = {
-          id: matchedMemberId || conv.id,
+          id: synthId,
           display_name: conv.title,
-          avatar_color: '#0284C7',
+          avatar_color: '#0EA5E9',
           last_seen_at: conv.updated_at || new Date().toISOString(),
           created_at: conv.created_at || new Date().toISOString(),
-          is_online: false
+          is_online: Boolean(connectionState !== 'offline' && onlineMemberIds?.has(synthId))
         };
         unified.push({
           id: synthMember.id,
@@ -134,10 +153,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
       return a.member.display_name.localeCompare(b.member.display_name);
     });
 
-    const q = searchQuery.trim().toLowerCase();
-    if (!q) return unified;
+    return unified;
+  }, [otherMembers, directConversations, currentMember.id, onlineMemberIds, connectionState]);
 
-    return unified.filter(item => {
+  const unifiedContacts = React.useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return allUnifiedContacts;
+
+    return allUnifiedContacts.filter((item) => {
       const m = item.member;
       return (
         m.display_name.toLowerCase().includes(q) ||
@@ -146,17 +169,34 @@ export const Sidebar: React.FC<SidebarProps> = ({
         (item.lastMessage?.content && item.lastMessage.content.toLowerCase().includes(q))
       );
     });
-  }, [otherMembers, directConversations, currentMember.id, searchQuery]);
+  }, [allUnifiedContacts, searchQuery]);
 
-  const [backendInfo, setBackendInfo] = useState<BackendInfo>(getCurrentBackendInfo());
+  const currentPalette = getMemberAvatarPalette(
+    currentMember.avatar_color || currentMember.id || currentMember.display_name
+  );
 
-  React.useEffect(() => {
-    const unsub = subscribeToBackendInfo((info) => setBackendInfo(info));
-    return () => unsub();
-  }, []);
+  // Header online count strictly matches friends with green online dots in CHATS & FRIENDS
+  const onlineFriends = allUnifiedContacts.filter((item) => item.member.is_online);
+  const onlineCount = onlineFriends.length;
 
-  const currentPalette = getMemberAvatarPalette(currentMember.avatar_color || currentMember.id || currentMember.display_name);
-  const onlineCount = members.filter(m => m.is_online).length;
+  const connectionMeta =
+    connectionState === 'connected'
+      ? {
+          label: 'Live',
+          title: 'Connected to circle',
+          dotClass: 'bg-emerald-500 ring-2 ring-emerald-100'
+        }
+      : connectionState === 'reconnecting'
+      ? {
+          label: 'Reconnecting',
+          title: 'Reconnecting to circle...',
+          dotClass: 'bg-amber-500 ring-2 ring-amber-100 animate-pulse'
+        }
+      : {
+          label: 'Offline',
+          title: 'Offline — Viewing cached messages',
+          dotClass: 'bg-rose-500 ring-2 ring-rose-100'
+        };
 
   return (
     <aside
@@ -171,36 +211,36 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </div>
           <div>
             <div className="flex items-center gap-1.5">
-              <span className="text-base font-bold tracking-tight text-[#24212B]">
-                Kith
-              </span>
+              <span className="text-base font-bold tracking-tight text-[#24212B]">Kith</span>
               <span className="text-[10px] text-[#8B7CF6] bg-[#F0ECFF] px-1.5 py-0.2 rounded-full font-semibold uppercase tracking-wider">
                 Circle
               </span>
             </div>
-            <div className="text-[10px] text-[#827D8B]">
-              {onlineCount} {onlineCount === 1 ? 'friend' : 'friends'} online
+            <div className="text-[10px] text-[#827D8B] min-h-[14px] flex items-center">
+              {isLoading && members.length === 0 ? (
+                <span className="inline-block h-2.5 w-20 bg-[#EAE5E0] rounded animate-pulse" />
+              ) : (
+                <span>
+                  {onlineCount} {onlineCount === 1 ? 'friend' : 'friends'} online
+                </span>
+              )}
             </div>
           </div>
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
+          {/* Single Download/Install App Trigger */}
           <PWAInstallButton variant="compact" />
 
-          {/* Connection status indicator - Unclickable */}
+          {/* Unified Connection Status Pill */}
           <div
+            data-testid="connection-status-pill"
             className="flex items-center gap-1 text-[10px] text-[#827D8B] py-1 px-2 rounded-xl border border-[#EAE5E0] bg-white shadow-2xs select-none pointer-events-none shrink-0"
-            title={backendInfo.status === 'connected' ? 'Connected to circle' : 'Connecting'}
+            title={connectionMeta.title}
           >
-            <span
-              className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                backendInfo.status === 'connected'
-                  ? 'bg-emerald-500 ring-2 ring-emerald-100'
-                  : 'bg-rose-500 ring-2 ring-rose-100'
-              }`}
-            />
-            <span className="text-[10px] font-semibold text-[#24212B]">
-              {backendInfo.status === 'connected' ? 'Live' : 'Connecting'}
+            <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${connectionMeta.dotClass}`} />
+            <span className="text-[10px] font-semibold text-[#24212B] whitespace-nowrap">
+              {connectionMeta.label}
             </span>
           </div>
         </div>
@@ -250,9 +290,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   <span className="truncate">{currentMember.status_text}</span>
                 </div>
               ) : (
-                <div className="text-[10px] text-[#827D8B] truncate">
-                  Set status or avatar...
-                </div>
+                <div className="text-[10px] text-[#827D8B] truncate">Set status or avatar...</div>
               )}
             </div>
           </div>
@@ -272,19 +310,23 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </div>
       </div>
 
-      {/* Online Friends Quick Avatar Strip (if online friends exist) */}
-      {otherMembers.some(m => m.is_online) && (
+      {/* Online Friends Quick Avatar Strip */}
+      {onlineFriends.length > 0 && (
         <div className="px-3.5 py-2.5 border-b border-[#EAE5E0] bg-[#FAF8F5]/40 overflow-x-auto">
           <div className="flex items-center gap-3">
-            {otherMembers.filter(m => m.is_online).map((member) => {
-              const pal = getMemberAvatarPalette(member.avatar_color || member.id || member.display_name);
+            {onlineFriends.map(({ member }) => {
+              const pal = getMemberAvatarPalette(
+                member.avatar_color || member.id || member.display_name
+              );
               return (
                 <button
                   key={`quick-${member.id}`}
                   type="button"
                   onClick={() => onStartDirectChat(member)}
                   className="flex flex-col items-center gap-1 shrink-0 group cursor-pointer focus:outline-none"
-                  title={`Chat with ${member.display_name}${member.status_text ? ` (${member.status_text})` : ''}`}
+                  title={`Chat with ${member.display_name}${
+                    member.status_text ? ` (${member.status_text})` : ''
+                  }`}
                 >
                   <div className="relative">
                     {member.avatar_url ? (
@@ -325,6 +367,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             type="text"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
+            aria-label="Search circle or friends"
             placeholder="Search circle or friends..."
             className="w-full h-8 pl-8 pr-3 text-xs bg-white border border-[#EAE5E0] rounded-xl text-[#24212B] placeholder-[#A39E98] focus:outline-none focus:border-[#8B7CF6] focus:ring-1 focus:ring-[#8B7CF6]/30 transition-all"
           />
@@ -344,60 +387,73 @@ export const Sidebar: React.FC<SidebarProps> = ({
               Group Room
             </span>
           </div>
-          {filteredGroups.map((conv) => {
-            const isActive = conv.id === activeConversationId;
-            return (
-              <button
-                key={conv.id}
-                type="button"
-                onClick={() => onSelectConversation(conv.id)}
-                className={`w-full px-4 py-2.5 text-left flex items-start gap-3 transition-all cursor-pointer min-h-[56px] ${
-                  isActive
-                    ? 'bg-[#F0ECFF] border-l-[3px] border-l-[#8B7CF6]'
-                    : 'hover:bg-[#FAF8F5] active:bg-[#FAF8F5]'
-                }`}
-              >
-                <div className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 border transition-colors mt-0.5 ${
-                  isActive
-                    ? 'bg-[#8B7CF6] text-white border-[#7868E8]'
-                    : 'bg-[#EDE9FE] text-[#6D28D9] border-[#DDD6FE]'
-                }`}>
-                  <Users className="w-4 h-4" />
-                </div>
-                <div className="flex-1 min-w-0">
-                  <div className="flex items-baseline justify-between mb-0.5">
-                    <span className="text-xs font-bold text-[#24212B] truncate">
-                      {conv.title}
-                    </span>
-                    {conv.last_message && (
-                      <span className="text-[10px] tabular-nums text-[#827D8B] shrink-0 ml-2">
-                        {formatMessageTime(conv.last_message.created_at)}
-                      </span>
-                    )}
+
+          {isLoading && filteredGroups.length === 0 ? (
+            <div className="px-4 py-2.5 flex items-center gap-3 animate-pulse">
+              <div className="w-9 h-9 rounded-xl bg-[#EAE5E0] shrink-0" />
+              <div className="flex-1 space-y-1.5">
+                <div className="h-3 w-28 bg-[#EAE5E0] rounded" />
+                <div className="h-2.5 w-40 bg-[#EAE5E0]/70 rounded" />
+              </div>
+            </div>
+          ) : (
+            filteredGroups.map((conv) => {
+              const isActive = conv.id === activeConversationId;
+              return (
+                <button
+                  key={conv.id}
+                  type="button"
+                  onClick={() => onSelectConversation(conv.id)}
+                  className={`w-full px-4 py-2.5 text-left flex items-start gap-3 transition-all cursor-pointer min-h-[56px] ${
+                    isActive
+                      ? 'bg-[#F0ECFF] border-l-[3px] border-l-[#8B7CF6]'
+                      : 'hover:bg-[#FAF8F5] active:bg-[#FAF8F5]'
+                  }`}
+                >
+                  <div
+                    className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 border transition-colors mt-0.5 ${
+                      isActive
+                        ? 'bg-[#8B7CF6] text-white border-[#7868E8]'
+                        : 'bg-[#EDE9FE] text-[#6D28D9] border-[#DDD6FE]'
+                    }`}
+                  >
+                    <Users className="w-4 h-4" />
                   </div>
-                  <p className="text-xs text-[#827D8B] truncate">
-                    {conv.last_message ? (
-                      conv.last_message.deleted_at ? (
-                        <span className="italic">Message deleted</span>
-                      ) : (
-                        <span>
-                          {conv.last_message.sender_name ? `${conv.last_message.sender_name}: ` : ''}
-                          {conv.last_message.content || 'Attached file'}
+                  <div className="flex-1 min-w-0">
+                    <div className="flex items-baseline justify-between mb-0.5">
+                      <span className="text-xs font-bold text-[#24212B] truncate">
+                        {conv.title}
+                      </span>
+                      {conv.last_message && (
+                        <span className="text-[10px] tabular-nums text-[#827D8B] shrink-0 ml-2">
+                          {formatMessageTime(conv.last_message.created_at)}
                         </span>
-                      )
-                    ) : (
-                      'Shared circle room for everyone'
-                    )}
-                  </p>
-                </div>
-                {conv.unread_count && conv.unread_count > 0 ? (
-                  <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-[#8B7CF6] text-white text-[10px] font-bold flex items-center justify-center shrink-0 self-center">
-                    {conv.unread_count}
-                  </span>
-                ) : null}
-              </button>
-            );
-          })}
+                      )}
+                    </div>
+                    <p className="text-xs text-[#827D8B] truncate">
+                      {conv.last_message ? (
+                        conv.last_message.deleted_at ? (
+                          <span className="italic">Message deleted</span>
+                        ) : (
+                          <span>
+                            {conv.last_message.sender_name ? `${conv.last_message.sender_name}: ` : ''}
+                            {conv.last_message.content || 'Attached file'}
+                          </span>
+                        )
+                      ) : (
+                        'Shared circle room for everyone'
+                      )}
+                    </p>
+                  </div>
+                  {conv.unread_count && conv.unread_count > 0 ? (
+                    <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-[#8B7CF6] text-white text-[10px] font-bold flex items-center justify-center shrink-0 self-center">
+                      {conv.unread_count}
+                    </span>
+                  ) : null}
+                </button>
+              );
+            })
+          )}
         </div>
 
         {/* Unified Direct Chats & Friends Section */}
@@ -408,29 +464,52 @@ export const Sidebar: React.FC<SidebarProps> = ({
               Chats & Friends
             </span>
             <span className="tabular-nums font-mono text-[10px] text-[#0369A1] bg-[#E0F2FE] px-2 py-0.5 rounded-full font-semibold">
-              {unifiedContacts.length}
+              {isLoading && allUnifiedContacts.length === 0 ? '…' : unifiedContacts.length}
             </span>
           </div>
 
-          {unifiedContacts.length > 0 ? (
+          {isLoading && unifiedContacts.length === 0 ? (
+            <div className="space-y-1 mt-1 px-4" aria-label="Loading friends">
+              {[0, 1, 2].map((idx) => (
+                <div key={idx} className="py-2.5 flex items-center gap-2.5 animate-pulse">
+                  <div className="w-9 h-9 rounded-xl bg-[#EAE5E0] shrink-0" />
+                  <div className="flex-1 space-y-1.5">
+                    <div className="h-3 w-24 bg-[#EAE5E0] rounded" />
+                    <div className="h-2.5 w-36 bg-[#EAE5E0]/70 rounded" />
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : unifiedContacts.length > 0 ? (
             <div className="space-y-0.5 mt-1">
               {unifiedContacts.map((item) => {
                 const member = item.member;
                 const conv = item.conversation;
                 const isActive = conv ? conv.id === activeConversationId : false;
-                const pal = getMemberAvatarPalette(member.avatar_color || member.id || member.display_name);
+                const pal = getMemberAvatarPalette(
+                  member.avatar_color || member.id || member.display_name
+                );
 
                 return (
                   <div
                     key={item.id}
                     onClick={() => onStartDirectChat(member)}
-                    className={`w-full px-4 py-2.5 flex items-center justify-between transition-all cursor-pointer min-h-[56px] group ${
+                    className={`relative w-full flex items-center transition-all cursor-pointer min-h-[56px] group ${
                       isActive
                         ? 'bg-[#E0F2FE]/60 border-l-[3px] border-l-[#0284C7]'
                         : 'hover:bg-[#FAF8F5] active:bg-[#FAF8F5]'
                     }`}
                   >
-                    <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                    {/* Full-row accessible button opening DM directly */}
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onStartDirectChat(member);
+                      }}
+                      aria-label={`Open direct chat with ${member.display_name}`}
+                      className="flex-1 min-w-0 px-4 py-2.5 flex items-center gap-2.5 text-left cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#8B7CF6]"
+                    >
                       <div className="relative shrink-0">
                         {member.avatar_url ? (
                           <img
@@ -451,7 +530,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
                           </div>
                         )}
                         {member.is_online && (
-                          <span className="absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-emerald-500 ring-2 ring-white" />
+                          <span
+                            data-testid={`online-dot-${member.id}`}
+                            title="Online"
+                            className="absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-emerald-500 ring-2 ring-[#F4F0EA]"
+                          />
                         )}
                       </div>
 
@@ -480,30 +563,20 @@ export const Sidebar: React.FC<SidebarProps> = ({
                               item.lastMessage.content || 'Attached file'
                             )
                           ) : (
-                            member.status_text || (member.is_online ? 'Active now — Tap to chat' : 'Offline — Tap to chat')
+                            member.status_text ||
+                            (member.is_online ? 'Active now — Tap to chat' : 'Offline — Tap to chat')
                           )}
                         </p>
                       </div>
-                    </div>
+                    </button>
 
-                    <div className="flex items-center gap-1 shrink-0 ml-2">
+                    {/* Right actions: unread badge + separate stopPropagation hover delete button */}
+                    <div className="flex items-center gap-1 shrink-0 pr-3">
                       {item.unreadCount && item.unreadCount > 0 ? (
                         <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-[#0284C7] text-white text-[10px] font-bold flex items-center justify-center shrink-0">
                           {item.unreadCount}
                         </span>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onStartDirectChat(member);
-                          }}
-                          title={`Message ${member.display_name}`}
-                          className="min-w-[32px] min-h-[32px] flex items-center justify-center text-[#827D8B] group-hover:text-[#0284C7] hover:bg-[#E0F2FE] rounded-lg transition-colors cursor-pointer"
-                        >
-                          <MessageSquarePlus className="w-3.5 h-3.5" />
-                        </button>
-                      )}
+                      ) : null}
 
                       {onDeleteMember && (
                         <button
@@ -514,7 +587,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                           }}
                           title={`Remove ${member.display_name}`}
                           aria-label={`Remove ${member.display_name}`}
-                          className="min-w-[32px] min-h-[32px] flex items-center justify-center text-[#827D8B] hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer opacity-70 sm:opacity-0 sm:group-hover:opacity-100"
+                          className="min-w-[30px] min-h-[30px] flex items-center justify-center text-[#827D8B] hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer opacity-70 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
                         </button>

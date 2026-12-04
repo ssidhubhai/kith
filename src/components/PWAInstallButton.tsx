@@ -1,4 +1,5 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
+import { createPortal } from 'react-dom';
 import { Download, Share2, X, CheckCircle2, Sparkles, Copy, Check, ExternalLink, AlertCircle, Info } from 'lucide-react';
 import { usePWAInstall } from '../hooks/usePWAInstall';
 
@@ -20,6 +21,15 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
     type: 'success' | 'error' | 'info';
     text: string;
   } | null>(null);
+
+  useEffect(() => {
+    if (!showModal) return;
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowModal(false);
+    };
+    window.addEventListener('keydown', handleKey);
+    return () => window.removeEventListener('keydown', handleKey);
+  }, [showModal]);
 
   // If app is already installed in standalone mode, hide button
   if (isInstalled) {
@@ -99,19 +109,30 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
         </button>
       )}
 
-      {/* Modal Download Banner Popup */}
-      {showModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-xs p-4 animate-in fade-in duration-150">
-          <div className="w-full max-w-sm rounded-2xl bg-[#FAF8F5] border border-[#EAE5E0] p-5 shadow-2xl space-y-4 relative animate-in zoom-in-95 duration-200">
-            {/* Close Button in Corner */}
-            <button
-              type="button"
-              onClick={() => setShowModal(false)}
-              aria-label="Close download popup"
-              className="absolute top-3.5 right-3.5 p-1.5 rounded-full text-[#827D8B] hover:text-[#24212B] hover:bg-[#EAE5E0] transition cursor-pointer"
+      {/* Modal Download Banner Popup (portaled to document.body so never clipped by header/backdrop-filter) */}
+      {showModal &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Download KithChat App"
+            onClick={() => setShowModal(false)}
+            className="fixed inset-0 z-[100] flex items-center justify-center bg-black/50 backdrop-blur-xs p-4 animate-in fade-in duration-150"
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-sm max-h-[90vh] overflow-y-auto rounded-2xl bg-[#FAF8F5] border border-[#EAE5E0] p-5 shadow-2xl space-y-4 relative animate-in zoom-in-95 duration-200"
             >
-              <X className="w-4 h-4" />
-            </button>
+              {/* Close Button in Corner */}
+              <button
+                type="button"
+                onClick={() => setShowModal(false)}
+                aria-label="Close download popup"
+                className="absolute top-3.5 right-3.5 p-1.5 rounded-full text-[#827D8B] hover:text-[#24212B] hover:bg-[#EAE5E0] transition cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
 
             {/* Header / Brand */}
             <div className="flex items-center gap-3">
@@ -254,9 +275,10 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
                 Cancel
               </button>
             </div>
-          </div>
-        </div>
-      )}
+            </div>
+          </div>,
+          document.body
+        )}
     </>
   );
 };

@@ -15,14 +15,10 @@ import {
   ShieldCheck,
   ArrowLeft
 } from 'lucide-react';
-import { Member, BackendInfo, AuthView } from '../types';
+import { Member, AuthView } from '../types';
 import { ChatEngine } from '../lib/chatEngine';
 import {
-  getSupabaseConfig,
   isSupabaseConfigured,
-  getCurrentBackendInfo,
-  subscribeToBackendInfo,
-  refreshBackendStatus,
   signUpWithAccount,
   signInWithIdentifier,
   signInWithGoogle,
@@ -72,15 +68,20 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     checking: false
   });
 
-  const [backendInfo, setBackendInfo] = useState<BackendInfo>(getCurrentBackendInfo());
   const isCloudConfigured = isSupabaseConfigured();
+  const [isBrowserOnline, setIsBrowserOnline] = useState(
+    typeof navigator !== 'undefined' ? navigator.onLine : true
+  );
 
   useEffect(() => {
-    refreshBackendStatus();
-    const unsub = subscribeToBackendInfo((info) => {
-      setBackendInfo(info);
-    });
-    return () => unsub();
+    const onOnline = () => setIsBrowserOnline(true);
+    const onOffline = () => setIsBrowserOnline(false);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
   }, []);
 
   // Debounced username availability checker
@@ -305,21 +306,27 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               </div>
             </div>
 
-            {/* Backend Status indicator - Unclickable, pure status indicator */}
+            {/* Connection Status indicator - lightweight, no blocking health check */}
             <div
               className={`text-[11px] font-medium px-2.5 py-1 rounded-full border flex items-center gap-1.5 select-none pointer-events-none ${
-                backendInfo.status === 'connected'
+                !isBrowserOnline
+                  ? 'bg-amber-50 text-amber-700 border-amber-200'
+                  : isCloudConfigured
                   ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                  : 'bg-rose-50 text-rose-700 border-rose-200'
+                  : 'bg-neutral-50 text-neutral-600 border-neutral-200'
               }`}
-              title={backendInfo.status === 'connected' ? 'Cloud Connected' : 'Connecting to Cloud'}
+              title={!isBrowserOnline ? 'Offline' : isCloudConfigured ? 'Cloud Ready' : 'Local Mode'}
             >
               <span
                 className={`w-1.5 h-1.5 rounded-full ${
-                  backendInfo.status === 'connected' ? 'bg-emerald-500' : 'bg-rose-500'
+                  !isBrowserOnline
+                    ? 'bg-amber-500'
+                    : isCloudConfigured
+                    ? 'bg-emerald-500'
+                    : 'bg-neutral-400'
                 }`}
               />
-              <span>{backendInfo.status === 'connected' ? 'Connected' : 'Connecting'}</span>
+              <span>{!isBrowserOnline ? 'Offline' : isCloudConfigured ? 'Live' : 'Local'}</span>
             </div>
           </div>
 

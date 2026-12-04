@@ -26,6 +26,25 @@ import {
   deriveUsernameFromGoogle
 } from './authValidation';
 import { prepareDownloadUrl } from './fileDownload';
+import {
+  resolveConnectionState,
+  reconcileIncomingMessage,
+  mergeServerMessages,
+  reconcileReaction,
+  pruneMessagesForCache,
+  shouldEmitTyping
+} from './chatStateUtils';
+import {
+  AVATAR_PALETTES,
+  getMemberAvatarPalette,
+  resolveAvatarColor
+} from './avatarUtils';
+import {
+  getConfiguredGifProvider,
+  buildGifApiUrl,
+  parseGifApiResponse
+} from './gifService';
+import type { Message } from '../types';
 
 
 test('fileValidation - sanitizes malicious and path traversal filenames', () => {
@@ -413,6 +432,263 @@ test('chatEngine - filters cached messages by conversationId synchronously', () 
   const roomEmpty = getCached('conv_none');
   assert.equal(roomEmpty.length, 0);
 });
+
+test('chatStateUtils - resolveConnectionState produces unified single source of truth', () => {
+  // Offline browser always wins
+  assert.equal(
+    resolveConnectionState({ isBrowserOnline: false, isSupabaseConfigured: true, realtimeStatus: 'SUBSCRIBED' }),
+    'offline'
+  );
+  assert.equal(
+    resolveConnectionState({ isBrowserOnline: false, isSupabaseConfigured: false, realtimeStatus: 'SUBSCRIBED' }),
+    'offline'
+  );
+  // Local/unconfigured mode while online is connected
+  assert.equal(
+    resolveConnectionState({ isBrowserOnline: true, isSupabaseConfigured: false, realtimeStatus: 'CLOSED' }),
+    'connected'
+  );
+  // Configured Supabase: SUBSCRIBED => connected, otherwise reconnecting
+  assert.equal(
+    resolveConnectionState({ isBrowserOnline: true, isSupabaseConfigured: true, realtimeStatus: 'SUBSCRIBED' }),
+    'connected'
+  );
+  assert.equal(
+    resolveConnectionState({ isBrowserOnline: true, isSupabaseConfigured: true, realtimeStatus: 'TIMED_OUT' }),
+    'reconnecting'
+  );
+  assert.equal(
+    resolveConnectionState({ isBrowserOnline: true, isSupabaseConfigured: true, realtimeStatus: 'CHANNEL_ERROR' }),
+    'reconnecting'
+  );
+  assert.equal(
+    resolveConnectionState({ isBrowserOnline: true, isSupabaseConfigured: true, realtimeStatus: 'CONNECTING' }),
+    'reconnecting'
+  );
+});
+
+test('chatStateUtils - reconcileIncomingMessage deduplicates optimistic pending bubbles by id', () => {
+  const baseMsg: Message = {
+    id: 'msg-opt-1',
+    conversation_id: 'conv-1',
+    sender_id: 'user-1',
+    sender_name: 'Alice',
+    content: 'Instant hello',
+    message_type: 'text',
+    created_at: '2026-11-01T10:00:00.000Z',
+    status: 'pending',
+    reactions: []
+  };
+
+  // Realtime INSERT arrives with same id
+  const confirmed: Message = {
+    ...baseMsg,
+    status: 'sent',
+    created_at: '2026-11-01T10:00:00.120Z'
+  };
+
+  const afterInsert = reconcileIncomingMessage([baseMsg], confirmed, 'insert');
+  assert.equal(afterInsert.length, 1);
+  assert.equal(afterInsert[0].id, 'msg-opt-1');
+  assert.equal(afterInsert[0].status, 'sent');
+
+  // Another message with earlier timestamp is sorted chronologically
+  const earlier: Message = {
+    id: 'msg-earlier',
+    conversation_id: 'conv-1',
+    sender_id: 'user-2',
+    sender_name: 'Bob',
+    content: 'Earlier message',
+    message_type: 'text',
+    created_at: '2026-11-01T09:59:00.000Z',
+    status: 'sent',
+    reactions: []
+  };
+  const sorted = reconcileIncomingMessage(afterInsert, earlier, 'insert');
+  assert.equal(sorted.length, 2);
+  assert.equal(sorted[0].id, 'msg-earlier');
+  assert.equal(sorted[1].id, 'msg-opt-1');
+
+  // Update & delete
+  const edited = reconcileIncomingMessage(sorted, { ...confirmed, content: 'Edited hello', updated_at: '2026-11-01T10:01:00Z' }, 'update');
+  assert.equal(edited[1].content, 'Edited hello');
+
+  const deleted = reconcileIncomingMessage(edited, { ...confirmed, deleted_at: '2026-11-01T10:02:00Z', content: 'This message was deleted' }, 'delete');
+  assert.equal(Boolean(deleted[1].deleted_at), true);
+  assert.equal(deleted[1].content, 'This message was deleted');
+});
+
+test('chatStateUtils - mergeServerMessages preserves pending messages while reconciling confirmed ones', () => {
+  const existing: Message[] = [
+    {
+      id: 'm1',
+      conversation_id: 'c1',
+      sender_id: 'u1',
+      content: 'Old',
+      message_type: 'text',
+      created_at: '2026-11-01T10:00:00Z',
+      status: 'sent',
+      reactions: []
+    },
+    {
+      id: 'm-pending',
+      conversation_id: 'c1',
+      sender_id: 'u1',
+      content: 'Still sending',
+      message_type: 'text',
+      created_at: '2026-11-01T10:05:00Z',
+      status: 'pending',
+      reactions: []
+    }
+  ];
+
+  const fetched: Message[] = [
+    {
+      id: 'm1',
+      conversation_id: 'c1',
+      sender_id: 'u1',
+      content: 'Old',
+      message_type: 'text',
+      created_at: '2026-11-01T10:00:00Z',
+      status: 'sent',
+      reactions: [{ id: 'r1', message_id: 'm1', member_id: 'u2', emoji: '👍', created_at: '2026-11-01T10:01:00Z' }]
+    },
+    {
+      id: 'm2',
+      conversation_id: 'c1',
+      sender_id: 'u2',
+      content: 'From friend',
+      message_type: 'text',
+      created_at: '2026-11-01T10:02:00Z',
+      status: 'sent',
+      reactions: []
+    }
+  ];
+
+  const merged = mergeServerMessages(existing, fetched);
+  assert.equal(merged.length, 3);
+  assert.equal(merged[0].reactions?.length, 1);
+  assert.equal(merged[1].id, 'm2');
+  assert.equal(merged[2].id, 'm-pending');
+  assert.equal(merged[2].status, 'pending');
+});
+
+test('chatStateUtils - reconcileReaction handles optimistic add, realtime dedup, and removal', () => {
+  const msgs: Message[] = [
+    {
+      id: 'm1',
+      conversation_id: 'c1',
+      sender_id: 'u1',
+      content: 'React to me',
+      message_type: 'text',
+      created_at: '2026-11-01T10:00:00Z',
+      reactions: []
+    }
+  ];
+
+  // Optimistic insert
+  const afterOpt = reconcileReaction(msgs, { id: 'opt-r1', message_id: 'm1', member_id: 'u2', emoji: '👍' }, 'insert');
+  assert.equal(afterOpt[0].reactions?.length, 1);
+  assert.equal(afterOpt[0].reactions?.[0].id, 'opt-r1');
+
+  // Realtime INSERT arrives with canonical server ID — deduplicates & updates ID
+  const afterRealtime = reconcileReaction(afterOpt, { id: 'srv-r1', message_id: 'm1', member_id: 'u2', emoji: '👍' }, 'insert');
+  assert.equal(afterRealtime[0].reactions?.length, 1);
+  assert.equal(afterRealtime[0].reactions?.[0].id, 'srv-r1');
+
+  // Delete by id only (as Supabase DELETE payload with REPLICA IDENTITY DEFAULT sends only primary key)
+  const afterDelete = reconcileReaction(afterRealtime, { id: 'srv-r1' }, 'delete');
+  assert.equal(afterDelete[0].reactions?.length, 0);
+});
+
+test('chatStateUtils - pruneMessagesForCache caps each conversation to 50 newest messages', () => {
+  const many: Message[] = Array.from({ length: 75 }, (_, i) => ({
+    id: `m-${i}`,
+    conversation_id: 'c1',
+    sender_id: 'u1',
+    content: `Msg ${i}`,
+    message_type: 'text' as const,
+    created_at: new Date(1700000000000 + i * 1000).toISOString()
+  }));
+
+  const pruned = pruneMessagesForCache({ c1: many, empty: [] }, 50);
+  assert.equal(pruned.c1.length, 50);
+  assert.equal(pruned.c1[0].id, 'm-25');
+  assert.equal(pruned.c1[49].id, 'm-74');
+  assert.equal(pruned.empty, undefined);
+});
+
+test('chatStateUtils - shouldEmitTyping enforces 1500ms throttle window', () => {
+  assert.equal(shouldEmitTyping(undefined, 10000, 1500), true);
+  assert.equal(shouldEmitTyping(10000, 10500, 1500), false);
+  assert.equal(shouldEmitTyping(10000, 11499, 1500), false);
+  assert.equal(shouldEmitTyping(10000, 11500, 1500), true);
+});
+
+test('avatarUtils - every Avatar Color Theme swatch matches its rendered avatar palette', () => {
+  for (const swatch of AVATAR_PALETTES) {
+    const resolved = getMemberAvatarPalette(swatch.color);
+    assert.equal(resolved.color, swatch.color);
+    assert.equal(resolved.name, swatch.name);
+    assert.equal(resolved.bg, swatch.bg);
+    assert.equal(resolved.text, swatch.text);
+    assert.equal(resolveAvatarColor(swatch.color), swatch.color);
+  }
+  // Named lookup also matches
+  assert.equal(getMemberAvatarPalette('Sage').name, 'Sage');
+  // Legacy hex aliases resolve cleanly to canonical palette hex
+  assert.equal(resolveAvatarColor('#6366F1'), '#8B7CF6');
+});
+
+test('gifService - resolves configured provider, builds API URLs, and parses Giphy & Tenor payloads', () => {
+  assert.equal(getConfiguredGifProvider({}).provider, 'none');
+  assert.equal(getConfiguredGifProvider({ VITE_GIPHY_API_KEY: 'g-key' }).provider, 'giphy');
+  assert.equal(getConfiguredGifProvider({ VITE_TENOR_API_KEY: 't-key' }).provider, 'tenor');
+
+  const giphyTrending = buildGifApiUrl('giphy', 'g-key', '');
+  assert.equal(giphyTrending.includes('api.giphy.com/v1/gifs/trending'), true);
+  const giphySearch = buildGifApiUrl('giphy', 'g-key', 'happy cat');
+  assert.equal(giphySearch.includes('api.giphy.com/v1/gifs/search'), true);
+  assert.equal(giphySearch.includes('q=happy+cat'), true);
+
+  const tenorTrending = buildGifApiUrl('tenor', 't-key', '');
+  assert.equal(tenorTrending.includes('tenor.googleapis.com/v2/featured'), true);
+  const tenorSearch = buildGifApiUrl('tenor', 't-key', 'thumbs up');
+  assert.equal(tenorSearch.includes('tenor.googleapis.com/v2/search'), true);
+
+  const parsedGiphy = parseGifApiResponse('giphy', {
+    data: [
+      {
+        id: 'g1',
+        title: 'Party Parrot',
+        images: {
+          fixed_height: { url: 'https://media.giphy.com/g1.gif' },
+          fixed_height_small: { url: 'https://media.giphy.com/g1-small.gif' }
+        }
+      }
+    ]
+  });
+  assert.equal(parsedGiphy.length, 1);
+  assert.equal(parsedGiphy[0].url, 'https://media.giphy.com/g1.gif');
+  assert.equal(parsedGiphy[0].previewUrl, 'https://media.giphy.com/g1-small.gif');
+
+  const parsedTenor = parseGifApiResponse('tenor', {
+    results: [
+      {
+        id: 't1',
+        content_description: 'Wave hello',
+        media_formats: {
+          gif: { url: 'https://media.tenor.com/t1.gif' },
+          tinygif: { url: 'https://media.tenor.com/t1-tiny.gif' }
+        }
+      }
+    ]
+  });
+  assert.equal(parsedTenor.length, 1);
+  assert.equal(parsedTenor[0].title, 'Wave hello');
+  assert.equal(parsedTenor[0].previewUrl, 'https://media.tenor.com/t1-tiny.gif');
+});
+
 
 
 

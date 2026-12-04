@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { Member } from '../types';
 import { getMemberAvatarPalette } from '../utils/avatarUtils';
+import { isInternalEmail } from '../utils/authValidation';
 
 interface FriendProfileCardProps {
   member: Member | null;
@@ -220,8 +221,8 @@ export const FriendProfileCard: React.FC<FriendProfileCardProps> = ({
                 </div>
               )}
 
-              {/* Email row (if present) */}
-              {member.email && (
+              {/* Email row: private — only visible on the signed-in user's own profile card */}
+              {isCurrentUser && member.email && !isInternalEmail(member.email) && (
                 <div className="p-3.5 flex items-center justify-between">
                   <div className="flex items-center gap-3">
                     <div className="w-8 h-8 rounded-xl bg-[#E0F2FE] text-[#0284C7] flex items-center justify-center shrink-0">

@@ -2,15 +2,12 @@ import React, { useState, useEffect, useRef, useCallback } from 'react';
 import {
   ChevronLeft,
   Search,
-  Database,
   ArrowDown,
-  Sparkles,
   X,
   RefreshCw,
   WifiOff,
   User,
-  Users,
-  AlertCircle
+  Users
 } from 'lucide-react';
 import { Conversation, Message, Member, Attachment, TypingIndicator, ConnectionState } from '../types';
 import { MessageItem } from './MessageItem';
@@ -20,11 +17,11 @@ import { formatDateDivider, groupMessages } from '../utils/messageGrouping';
 import { filterMessagesByQuery } from '../utils/conversationUtils';
 import { useVisualViewport } from '../hooks/useVisualViewport';
 import { getMemberAvatarPalette } from '../utils/avatarUtils';
-import { PWAInstallButton } from './PWAInstallButton';
 
 interface ChatAreaProps {
   conversation: Conversation;
   messages: Message[];
+  isLoadingMessages?: boolean;
   currentMember: Member;
   members: Member[];
   typingIndicators: TypingIndicator[];
@@ -50,6 +47,7 @@ interface ChatAreaProps {
 export const ChatArea: React.FC<ChatAreaProps> = ({
   conversation,
   messages,
+  isLoadingMessages = false,
   currentMember,
   members,
   typingIndicators,
@@ -61,7 +59,6 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
   onToggleReaction,
   onOpenAttachment,
   onBackToSidebar,
-  onOpenSupabaseModal,
   onTyping,
   draft,
   onDraftChange,
@@ -80,8 +77,16 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const prevLastMsgIdRef = useRef<string | null>(
+    messages.length > 0 ? messages[messages.length - 1].id : null
+  );
   const prevMessagesCountRef = useRef(messages.length);
   const prevConversationIdRef = useRef(conversation.id);
+
+  // Saved scroll state for in-chat search open/close restoration
+  const savedScrollTopBeforeSearchRef = useRef<number | null>(null);
+  const wasAtBottomBeforeSearchRef = useRef<boolean>(true);
+  const prevHadSearchQueryRef = useRef<boolean>(false);
 
   const { isKeyboardOpen } = useVisualViewport();
   const scrollRafRef = useRef<number | null>(null);
@@ -95,6 +100,18 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
     };
   }, []);
 
+  const scrollToBottom = useCallback((behavior: ScrollBehavior = 'smooth') => {
+    const container = scrollContainerRef.current;
+    if (container) {
+      container.scrollTo({ top: container.scrollHeight, behavior });
+    } else {
+      messagesEndRef.current?.scrollIntoView({ behavior, block: 'end' });
+    }
+    isScrolledUpRef.current = false;
+    setIsScrolledUp(false);
+    setHasNewUnseen(false);
+  }, []);
+
   const displayedMessages = React.useMemo(() => {
     return searchQuery.trim()
       ? filterMessagesByQuery(messages, searchQuery)
@@ -105,42 +122,127 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
     return groupMessages(displayedMessages);
   }, [displayedMessages]);
 
-  // Auto-scroll logic: scroll on conversation switch, when at bottom, or when user sends message
+  // Reset search state and jump to bottom cleanly on conversation switch
   useEffect(() => {
     const isConvChange = prevConversationIdRef.current !== conversation.id;
-    prevConversationIdRef.current = conversation.id;
-
     if (isConvChange) {
-      messagesEndRef.current?.scrollIntoView({ behavior: 'auto' });
-      isScrolledUpRef.current = false;
-      setIsScrolledUp(false);
-      setHasNewUnseen(false);
+      prevConversationIdRef.current = conversation.id;
+      prevMessagesCountRef.current = messages.length;
+      prevLastMsgIdRef.current = messages.length > 0 ? messages[messages.length - 1].id : null;
+      setSearchQuery('');
+      setShowSearch(false);
+      setReplyingTo(null);
+      prevHadSearchQueryRef.current = false;
+      savedScrollTopBeforeSearchRef.current = null;
+      wasAtBottomBeforeSearchRef.current = true;
+
+      requestAnimationFrame(() => {
+        scrollToBottom('auto');
+      });
       return;
     }
 
-    if (messages.length > prevMessagesCountRef.current) {
-      const lastMsg = messages[messages.length - 1];
-      const isSentByMe = lastMsg?.sender_id === currentMember.id;
-      if (!isScrolledUp || isSentByMe) {
-        messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-        isScrolledUpRef.current = false;
-        setIsScrolledUp(false);
-        setHasNewUnseen(false);
+    const lastMsg = messages.length > 0 ? messages[messages.length - 1] : null;
+    const lastMsgChanged = Boolean(lastMsg && lastMsg.id !== prevLastMsgIdRef.current);
+    const grew = messages.length > prevMessagesCountRef.current;
+
+    if ((grew || lastMsgChanged) && lastMsg && !searchQuery.trim()) {
+      const isSentByMe = lastMsg.sender_id === currentMember.id;
+      const wasInitialLoad = prevMessagesCountRef.current === 0;
+      if (wasInitialLoad) {
+        requestAnimationFrame(() => {
+          scrollToBottom('auto');
+        });
+      } else if (!isScrolledUpRef.current || isSentByMe) {
+        // Double rAF ensures bubble + bottom reaction row are fully laid out before smooth scroll
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => {
+            scrollToBottom('smooth');
+          });
+        });
       } else {
         setHasNewUnseen(true);
       }
     }
+
     prevMessagesCountRef.current = messages.length;
-  }, [messages.length, conversation.id, isScrolledUp, currentMember.id, messages]);
+    prevLastMsgIdRef.current = lastMsg ? lastMsg.id : null;
+  }, [messages, conversation.id, currentMember.id, searchQuery, scrollToBottom]);
+
+  // Restore scroll position when clearing/closing in-chat search instead of jumping to oldest message
+  useEffect(() => {
+    const hasQuery = searchQuery.trim().length > 0;
+    if (hasQuery && !prevHadSearchQueryRef.current) {
+      // Transitioning into filtered search results: capture current scroll position if not already saved
+      if (savedScrollTopBeforeSearchRef.current === null && scrollContainerRef.current) {
+        savedScrollTopBeforeSearchRef.current = scrollContainerRef.current.scrollTop;
+        wasAtBottomBeforeSearchRef.current = !isScrolledUpRef.current;
+      }
+    } else if (!hasQuery && prevHadSearchQueryRef.current) {
+      // Transitioning out of search back to full chat feed: restore bottom or previous scrollTop
+      const restoreAtBottom = wasAtBottomBeforeSearchRef.current;
+      const savedTop = savedScrollTopBeforeSearchRef.current;
+      savedScrollTopBeforeSearchRef.current = null;
+
+      requestAnimationFrame(() => {
+        const container = scrollContainerRef.current;
+        if (!container) return;
+        if (restoreAtBottom || savedTop === null) {
+          container.scrollTo({ top: container.scrollHeight, behavior: 'auto' });
+          isScrolledUpRef.current = false;
+          setIsScrolledUp(false);
+          setHasNewUnseen(false);
+        } else {
+          container.scrollTo({ top: savedTop, behavior: 'auto' });
+        }
+      });
+    }
+    prevHadSearchQueryRef.current = hasQuery;
+  }, [searchQuery]);
 
   // Handle keyboard popup: ensure latest messages remain visible
   useEffect(() => {
-    if (isKeyboardOpen && !isScrolledUp) {
-      setTimeout(() => {
-        messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    if (isKeyboardOpen && !isScrolledUpRef.current) {
+      const t = setTimeout(() => {
+        scrollToBottom('smooth');
       }, 60);
+      return () => clearTimeout(t);
     }
-  }, [isKeyboardOpen, isScrolledUp]);
+  }, [isKeyboardOpen, scrollToBottom]);
+
+  const handleOpenSearch = () => {
+    if (scrollContainerRef.current) {
+      savedScrollTopBeforeSearchRef.current = scrollContainerRef.current.scrollTop;
+      wasAtBottomBeforeSearchRef.current = !isScrolledUpRef.current;
+    } else {
+      wasAtBottomBeforeSearchRef.current = true;
+    }
+    setShowSearch(true);
+  };
+
+  const handleCloseSearch = () => {
+    const hadQuery = searchQuery.trim().length > 0;
+    setSearchQuery('');
+    setShowSearch(false);
+
+    // If search was opened and closed without a query, still restore scroll if user scrolled
+    if (!hadQuery) {
+      const restoreAtBottom = wasAtBottomBeforeSearchRef.current;
+      const savedTop = savedScrollTopBeforeSearchRef.current;
+      savedScrollTopBeforeSearchRef.current = null;
+      requestAnimationFrame(() => {
+        const container = scrollContainerRef.current;
+        if (!container) return;
+        if (restoreAtBottom) {
+          container.scrollTo({ top: container.scrollHeight, behavior: 'auto' });
+          isScrolledUpRef.current = false;
+          setIsScrolledUp(false);
+        } else if (savedTop !== null) {
+          container.scrollTo({ top: savedTop, behavior: 'auto' });
+        }
+      });
+    }
+  };
 
   const handleScroll = useCallback(() => {
     if (scrollRafRef.current !== null) return;
@@ -161,12 +263,6 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
     });
   }, []);
 
-  const scrollToBottom = () => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-    setIsScrolledUp(false);
-    setHasNewUnseen(false);
-  };
-
   const handleScrollToMessage = (messageId: string) => {
     const el = document.getElementById(`message-${messageId}`);
     if (el) {
@@ -181,15 +277,19 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
     .map((t) => t.display_name);
 
   // Direct chat other member
-  const otherMemberId = conversation.type === 'direct'
-    ? conversation.participant_ids?.find((id) => id !== currentMember.id)
-    : null;
+  const otherMemberId =
+    conversation.type === 'direct'
+      ? conversation.participant_ids?.find((id) => id !== currentMember.id)
+      : null;
   const otherMember = members.find((m) => m.id === otherMemberId);
 
   let subtitle = '';
   if (conversation.type === 'group') {
     const onlineCount = members.filter((m) => m.is_online).length;
-    subtitle = `${members.length} members · ${onlineCount} online`;
+    subtitle =
+      members.length === 0 && isLoadingMessages
+        ? 'Syncing circle...'
+        : `${members.length} ${members.length === 1 ? 'member' : 'members'} · ${onlineCount} online`;
   } else if (otherMember) {
     if (otherMember.status_text) {
       subtitle = otherMember.status_text;
@@ -203,30 +303,37 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
     : null;
 
   // First unread message id for divider
-  const firstUnreadMsgId = lastReadTime > 0
-    ? messages.find(
-        (m) =>
-          new Date(m.created_at).getTime() > lastReadTime &&
-          m.sender_id !== currentMember.id
-      )?.id
-    : null;
+  const firstUnreadMsgId =
+    lastReadTime > 0
+      ? messages.find(
+          (m) =>
+            new Date(m.created_at).getTime() > lastReadTime &&
+            m.sender_id !== currentMember.id
+        )?.id
+      : null;
 
   return (
     <main
       aria-label="Chat conversation view"
       className="flex-1 flex flex-col h-full bg-[#FAF8F5] relative overflow-hidden min-w-0"
     >
-      {/* Network / Connection status banner */}
+      {/* Unified Connection Status Banner (ONLY shown when reconnecting or offline; z-index below modals) */}
       {connectionState === 'reconnecting' && (
-        <div className="bg-[#FEF3C7] border-b border-[#FDE68A] text-[#92400E] px-4 py-1.5 text-xs font-medium flex items-center justify-center gap-2 z-30 shrink-0 animate-in slide-in-from-top duration-150">
-          <RefreshCw className="w-3.5 h-3.5 animate-spin text-[#D97706]" />
+        <div
+          role="status"
+          className="bg-[#FEF3C7] border-b border-[#FDE68A] text-[#92400E] px-4 py-1.5 text-xs font-medium flex items-center justify-center gap-2 z-20 shrink-0"
+        >
+          <RefreshCw className="w-3.5 h-3.5 animate-spin text-[#D97706] shrink-0" />
           <span>Reconnecting to circle...</span>
         </div>
       )}
-      {connectionState === 'connection_failed' && (
-        <div className="bg-rose-50 border-b border-rose-200 text-rose-700 px-4 py-1.5 text-xs font-medium flex items-center justify-center gap-2 z-30 shrink-0 animate-in slide-in-from-top duration-150">
-          <WifiOff className="w-3.5 h-3.5 text-rose-600" />
-          <span>Connection disrupted. Messages will retry when connection returns.</span>
+      {connectionState === 'offline' && (
+        <div
+          role="status"
+          className="bg-amber-50 border-b border-amber-200 text-amber-800 px-4 py-1.5 text-xs font-medium flex items-center justify-center gap-2 z-20 shrink-0"
+        >
+          <WifiOff className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+          <span>Offline — Viewing cached messages. New messages will send when back online.</span>
         </div>
       )}
 
@@ -251,6 +358,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
               onClick={() => onOpenFriendProfile?.(otherMember)}
               className="relative shrink-0 cursor-pointer"
               title={`View ${otherMember.display_name}'s profile`}
+              aria-label={`View ${otherMember.display_name}'s profile`}
             >
               {otherMember.avatar_url ? (
                 <img
@@ -281,7 +389,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
           )}
 
           <div
-            className="min-w-0 cursor-pointer"
+            className={`min-w-0 ${otherMember ? 'cursor-pointer' : ''}`}
             onClick={() => otherMember && onOpenFriendProfile?.(otherMember)}
           >
             <div className="flex items-center gap-1.5 flex-wrap">
@@ -303,16 +411,12 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                 </span>
               )}
             </div>
-            <p className="text-[11px] text-[#827D8B] truncate mt-0.5">
-              {subtitle}
-            </p>
+            <p className="text-[11px] text-[#827D8B] truncate mt-0.5">{subtitle}</p>
           </div>
         </div>
 
-        {/* Top Bar Actions */}
+        {/* Top Bar Actions (Download/Install button lives only in Sidebar) */}
         <div className="flex items-center gap-1.5 shrink-0">
-          <PWAInstallButton variant="compact" />
-
           {showSearch ? (
             <div className="flex items-center gap-1.5 border border-[#8B7CF6] rounded-xl px-2.5 py-1 bg-white shadow-2xs">
               <Search className="w-3.5 h-3.5 text-[#827D8B]" />
@@ -321,15 +425,16 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                 autoFocus
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') handleCloseSearch();
+                }}
+                aria-label="Search messages"
                 placeholder="Search..."
                 className="w-28 sm:w-44 text-xs text-[#24212B] focus:outline-none placeholder-[#A39E98]"
               />
               <button
                 type="button"
-                onClick={() => {
-                  setSearchQuery('');
-                  setShowSearch(false);
-                }}
+                onClick={handleCloseSearch}
                 aria-label="Close search"
                 className="p-1 text-[#827D8B] hover:text-[#24212B] cursor-pointer"
               >
@@ -339,7 +444,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
           ) : (
             <button
               type="button"
-              onClick={() => setShowSearch(true)}
+              onClick={handleOpenSearch}
               title="Search conversation"
               aria-label="Search messages in conversation"
               className="min-w-[36px] min-h-[36px] flex items-center justify-center text-[#827D8B] hover:text-[#8B7CF6] hover:bg-[#F0ECFF] rounded-xl transition-colors cursor-pointer"
@@ -366,10 +471,11 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
       <div
         ref={scrollContainerRef}
         onScroll={handleScroll}
-        className="flex-1 overflow-y-auto overscroll-y-contain [webkit-overflow-scrolling:touch] py-3 sm:py-4 space-y-3 sm:space-y-4 min-h-0"
+        data-testid="message-feed"
+        className="flex-1 overflow-y-auto overscroll-y-contain [webkit-overflow-scrolling:touch] pt-3 sm:pt-4 pb-6 space-y-3 sm:space-y-4 min-h-0"
       >
         {/* Load older messages button */}
-        {hasMore && (
+        {hasMore && !searchQuery.trim() && (
           <div className="text-center py-2">
             <button
               type="button"
@@ -381,8 +487,26 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
           </div>
         )}
 
-        {/* Message Groups */}
-        {messageGroups.length > 0 ? (
+        {/* Skeleton Loaders during initial hydration (prevents empty-state flash) */}
+        {isLoadingMessages && messageGroups.length === 0 && !searchQuery.trim() ? (
+          <div className="max-w-4xl mx-auto w-full px-4 md:px-6 space-y-5 py-4" aria-label="Loading messages">
+            {[0, 1, 2, 3].map((i) => (
+              <div key={i} className="flex items-start gap-3 animate-pulse">
+                <div className="w-8 h-8 rounded-xl bg-[#EAE5E0] shrink-0" />
+                <div className="space-y-2 flex-1 max-w-md">
+                  <div className="flex items-center gap-2">
+                    <div className="h-3 w-20 bg-[#EAE5E0] rounded-md" />
+                    <div className="h-2.5 w-10 bg-[#EAE5E0]/70 rounded-md" />
+                  </div>
+                  <div
+                    className="h-9 bg-white border border-[#EAE5E0] rounded-2xl"
+                    style={{ width: `${55 + (i % 3) * 18}%` }}
+                  />
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : messageGroups.length > 0 ? (
           <div className="max-w-4xl mx-auto w-full">
             {messageGroups.map((group, groupIdx) => {
               const firstMsg = group.messages[0];
@@ -444,11 +568,13 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
           </div>
         ) : (
           <div className="h-64 sm:h-72 flex flex-col items-center justify-center text-center px-4">
-            <div className={`w-10 h-10 rounded-2xl flex items-center justify-center mb-3 shadow-xs border ${
-              conversation.type === 'group'
-                ? 'bg-[#F0ECFF] border-[#DDD6FE] text-[#8B7CF6]'
-                : 'bg-[#E0F2FE] border-[#BAE6FD] text-[#0284C7]'
-            }`}>
+            <div
+              className={`w-10 h-10 rounded-2xl flex items-center justify-center mb-3 shadow-xs border ${
+                conversation.type === 'group'
+                  ? 'bg-[#F0ECFF] border-[#DDD6FE] text-[#8B7CF6]'
+                  : 'bg-[#E0F2FE] border-[#BAE6FD] text-[#0284C7]'
+              }`}
+            >
               {conversation.type === 'group' ? (
                 <Users className="w-5 h-5" />
               ) : (
@@ -472,28 +598,42 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
           </div>
         )}
 
-        <div ref={messagesEndRef} />
+        {/* Bottom sentinel with extra clearance so bottom reaction bar is always visible */}
+        <div ref={messagesEndRef} className="h-3 shrink-0" />
       </div>
 
-      {/* Floating Scroll to Bottom Button */}
-      {isScrolledUp && (
+      {/* Floating Jump to Bottom Button */}
+      {isScrolledUp && !searchQuery.trim() && (
         <button
           type="button"
-          onClick={scrollToBottom}
-          aria-label="Scroll to newest messages"
-          className="absolute bottom-20 sm:bottom-24 right-4 sm:right-6 z-20 px-3.5 py-1.5 bg-[#8B7CF6] text-white text-xs font-semibold rounded-full shadow-[0_4px_16px_rgba(139,124,246,0.35)] flex items-center gap-1.5 hover:bg-[#7868E8] transition-all cursor-pointer animate-in fade-in zoom-in-95 duration-150"
+          onClick={() => scrollToBottom('smooth')}
+          aria-label="Jump to bottom"
+          className="absolute bottom-24 sm:bottom-28 right-4 sm:right-6 z-20 px-3.5 py-1.5 bg-[#8B7CF6] text-white text-xs font-semibold rounded-full shadow-[0_4px_16px_rgba(139,124,246,0.35)] flex items-center gap-1.5 hover:bg-[#7868E8] transition-all cursor-pointer animate-in fade-in zoom-in-95 duration-150"
         >
-          <span>{hasNewUnseen ? 'New messages ↓' : 'Latest'}</span>
+          <span>{hasNewUnseen ? 'New messages' : 'Jump to bottom'}</span>
           <ArrowDown className="w-3.5 h-3.5" />
         </button>
       )}
 
-      {/* Typing Indicator */}
+      {/* Live Typing Indicator above Composer */}
       {activeTypers.length > 0 && (
-        <div className="px-4 md:px-6 py-1 text-[11px] text-[#8B7CF6] italic font-medium shrink-0 animate-pulse">
-          {activeTypers.length === 1
-            ? `${activeTypers[0]} is typing...`
-            : `${activeTypers.slice(0, 2).join(' and ')} are typing...`}
+        <div
+          role="status"
+          aria-live="polite"
+          className="px-4 md:px-6 py-1.5 bg-[#FAF8F5] text-xs text-[#6D28D9] font-medium shrink-0 flex items-center gap-2"
+        >
+          <span className="inline-flex items-center gap-0.5" aria-hidden="true">
+            <span className="w-1.5 h-1.5 rounded-full bg-[#8B7CF6] animate-bounce [animation-delay:-0.3s]" />
+            <span className="w-1.5 h-1.5 rounded-full bg-[#8B7CF6] animate-bounce [animation-delay:-0.15s]" />
+            <span className="w-1.5 h-1.5 rounded-full bg-[#8B7CF6] animate-bounce" />
+          </span>
+          <span className="italic">
+            {activeTypers.length === 1
+              ? `${activeTypers[0]} is typing...`
+              : activeTypers.length === 2
+              ? `${activeTypers[0]} and ${activeTypers[1]} are typing...`
+              : `${activeTypers[0]}, ${activeTypers[1]} and others are typing...`}
+          </span>
         </div>
       )}
 

@@ -24,7 +24,7 @@ import {
   Image as ImageIcon
 } from 'lucide-react';
 import { Member } from '../types';
-import { getMemberAvatarPalette } from '../utils/avatarUtils';
+import { AVATAR_PALETTES, getMemberAvatarPalette, resolveAvatarColor } from '../utils/avatarUtils';
 import { ChatEngine } from '../lib/chatEngine';
 import {
   getCurrentAuthUser,
@@ -53,17 +53,6 @@ const PRESET_STATUSES = [
   '🌙 Away'
 ];
 
-const AVATAR_PALETTES = [
-  { name: 'Lavender', color: '#8B7CF6', bg: '#F0ECFF', text: '#6D28D9', border: '#DDD6FE' },
-  { name: 'Sage', color: '#10B981', bg: '#ECFDF5', text: '#047857', border: '#A7F3D0' },
-  { name: 'Rose', color: '#F43F5E', bg: '#FFF1F2', text: '#BE123C', border: '#FECDD3' },
-  { name: 'Butter', color: '#F59E0B', bg: '#FEF3C7', text: '#B45309', border: '#FDE68A' },
-  { name: 'Sky', color: '#0EA5E9', bg: '#F0F9FF', text: '#0369A1', border: '#BAE6FD' },
-  { name: 'Peach', color: '#F97316', bg: '#FFF7ED', text: '#C2410C', border: '#FFEDD5' },
-  { name: 'Orchid', color: '#A855F7', bg: '#FAF5FF', text: '#7E22CE', border: '#E9D5FF' },
-  { name: 'Mint', color: '#14B8A6', bg: '#F0FDFA', text: '#0F766E', border: '#99F6E4' }
-];
-
 export const AccountSettingsModal: React.FC<AccountSettingsModalProps> = ({
   isOpen,
   onClose,
@@ -77,7 +66,9 @@ export const AccountSettingsModal: React.FC<AccountSettingsModalProps> = ({
   const [displayName, setDisplayName] = useState(currentMember.display_name || '');
   const [nickname, setNickname] = useState(currentMember.nickname || '');
   const [statusText, setStatusText] = useState(currentMember.status_text || '');
-  const [avatarColor, setAvatarColor] = useState(currentMember.avatar_color || '#8B7CF6');
+  const [avatarColor, setAvatarColor] = useState(() =>
+    resolveAvatarColor(currentMember.avatar_color || currentMember.id || currentMember.display_name)
+  );
   const [avatarUrl, setAvatarUrl] = useState(currentMember.avatar_url || '');
   const [hideLastSeen, setHideLastSeen] = useState(!!currentMember.hide_last_seen);
   const [isSavingProfile, setIsSavingProfile] = useState(false);
@@ -107,9 +98,12 @@ export const AccountSettingsModal: React.FC<AccountSettingsModalProps> = ({
       setDisplayName(currentMember.display_name || '');
       setNickname(currentMember.nickname || '');
       setStatusText(currentMember.status_text || '');
-      setAvatarColor(currentMember.avatar_color || '#8B7CF6');
+      setAvatarColor(
+        resolveAvatarColor(currentMember.avatar_color || currentMember.id || currentMember.display_name)
+      );
       setAvatarUrl(currentMember.avatar_url || '');
       setHideLastSeen(!!currentMember.hide_last_seen);
+      setConfirmingSignOut(false);
       setPasswordMessage(null);
       setOauthError(null);
       setEmailMessage(null);
@@ -336,7 +330,7 @@ export const AccountSettingsModal: React.FC<AccountSettingsModalProps> = ({
         <div className="p-6 overflow-y-auto space-y-6 flex-1">
           {/* TAB 1: PROFILE */}
           {activeTab === 'profile' && (
-            <form onSubmit={handleSaveProfile} className="space-y-5">
+            <form id="kith-profile-form" onSubmit={handleSaveProfile} className="space-y-5">
               {/* Live Avatar Preview & Gallery Upload */}
               <div className="flex flex-col sm:flex-row items-center gap-4 p-4 bg-white border border-[#EAE5E0] rounded-2xl shadow-2xs">
                 <div className="relative group shrink-0">
@@ -475,26 +469,32 @@ export const AccountSettingsModal: React.FC<AccountSettingsModalProps> = ({
               <div>
                 <label className="block text-xs font-medium text-[#4A4553] mb-1.5">Avatar Color Theme</label>
                 <div className="grid grid-cols-4 sm:grid-cols-8 gap-2">
-                  {AVATAR_PALETTES.map((p) => (
-                    <button
-                      key={p.color}
-                      type="button"
-                      onClick={() => setAvatarColor(p.color)}
-                      className="group flex flex-col items-center gap-1 focus:outline-none"
-                    >
-                      <div
-                        className={`w-9 h-9 rounded-xl flex items-center justify-center transition-all ${
-                          avatarColor === p.color
-                            ? 'ring-2 ring-[#8B7CF6] ring-offset-2 scale-105'
-                            : 'hover:scale-105'
-                        }`}
-                        style={{ backgroundColor: p.bg, border: `1px solid ${p.border}` }}
+                  {AVATAR_PALETTES.map((p) => {
+                    const isSelected = avatarColor.toLowerCase() === p.color.toLowerCase();
+                    return (
+                      <button
+                        key={p.color}
+                        type="button"
+                        title={p.name}
+                        aria-label={`Select ${p.name} avatar theme`}
+                        aria-pressed={isSelected}
+                        onClick={() => setAvatarColor(p.color)}
+                        className="group flex flex-col items-center gap-1 focus:outline-none cursor-pointer"
                       >
-                        {avatarColor === p.color && <Check className="w-4 h-4" style={{ color: p.text }} />}
-                      </div>
-                      <span className="text-[10px] text-[#827D8B] truncate">{p.name}</span>
-                    </button>
-                  ))}
+                        <div
+                          className={`w-9 h-9 rounded-xl flex items-center justify-center transition-all ${
+                            isSelected
+                              ? 'ring-2 ring-[#8B7CF6] ring-offset-2 scale-105'
+                              : 'hover:scale-105'
+                          }`}
+                          style={{ backgroundColor: p.bg, border: `1px solid ${p.border}` }}
+                        >
+                          {isSelected && <Check className="w-4 h-4" style={{ color: p.text }} />}
+                        </div>
+                        <span className="text-[10px] text-[#827D8B] truncate">{p.name}</span>
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
 
@@ -524,23 +524,11 @@ export const AccountSettingsModal: React.FC<AccountSettingsModalProps> = ({
                 </div>
               </label>
 
-              {/* Save Button */}
-              <div className="pt-2 flex items-center justify-between">
-                {profileSuccess && (
-                  <span className="text-xs font-medium text-emerald-600 flex items-center gap-1.5">
-                    <Check className="w-3.5 h-3.5" /> Profile updated!
-                  </span>
-                )}
-                {!profileSuccess && <div />}
-
-                <button
-                  type="submit"
-                  disabled={isSavingProfile}
-                  className="px-5 py-2.5 bg-[#8B7CF6] hover:bg-[#7C6BF5] text-white text-xs font-semibold rounded-xl transition-all shadow-xs flex items-center gap-2"
-                >
-                  {isSavingProfile ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <span>Save Profile</span>}
-                </button>
-              </div>
+              {profileSuccess && (
+                <div className="text-xs font-medium text-emerald-600 flex items-center gap-1.5">
+                  <Check className="w-3.5 h-3.5" /> Profile updated!
+                </div>
+              )}
             </form>
           )}
 
@@ -863,30 +851,30 @@ export const AccountSettingsModal: React.FC<AccountSettingsModalProps> = ({
               </form>
 
               {/* Sign Out Card */}
-              <div className="p-4 bg-rose-50/50 border border-rose-200/60 rounded-2xl flex items-center justify-between">
-                <div>
+              <div className="p-4 bg-rose-50/50 border border-rose-200/60 rounded-2xl flex items-center justify-between gap-3">
+                <div className="min-w-0">
                   <h4 className="text-xs font-bold text-rose-900">Sign Out</h4>
                   <p className="text-[11px] text-rose-700/80">
                     Sign out of this browser. Your messages and account remain safe in the cloud.
                   </p>
                 </div>
                 {confirmingSignOut ? (
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-2 shrink-0">
                     <button
                       type="button"
                       onClick={async () => {
                         await onSignOut();
                         onClose();
                       }}
-                      className="px-3.5 py-1.5 bg-rose-600 hover:bg-rose-700 text-white font-semibold text-xs rounded-xl shadow-xs transition-all flex items-center gap-1.5"
+                      className="px-3.5 py-1.5 bg-rose-600 hover:bg-rose-700 text-white font-semibold text-xs rounded-xl shadow-xs transition-all flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
                     >
-                      <LogOut className="w-3.5 h-3.5" />
+                      <LogOut className="w-3.5 h-3.5 shrink-0" />
                       <span>Confirm Sign Out</span>
                     </button>
                     <button
                       type="button"
                       onClick={() => setConfirmingSignOut(false)}
-                      className="px-3 py-1.5 bg-white hover:bg-[#FAF8F5] text-[#4A4553] border border-[#EAE5E0] text-xs font-medium rounded-xl transition-all"
+                      className="px-3 py-1.5 bg-white hover:bg-[#FAF8F5] text-[#4A4553] border border-[#EAE5E0] text-xs font-medium rounded-xl transition-all whitespace-nowrap shrink-0 cursor-pointer"
                     >
                       Cancel
                     </button>
@@ -895,15 +883,75 @@ export const AccountSettingsModal: React.FC<AccountSettingsModalProps> = ({
                   <button
                     type="button"
                     onClick={() => setConfirmingSignOut(true)}
-                    className="px-4 py-2 bg-white hover:bg-rose-50 text-rose-600 border border-rose-200 font-semibold text-xs rounded-xl shadow-2xs transition-all flex items-center gap-2"
+                    className="px-4 py-2 bg-white hover:bg-rose-50 text-rose-600 border border-rose-200 font-semibold text-xs rounded-xl shadow-2xs transition-all flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
                   >
-                    <LogOut className="w-3.5 h-3.5" />
+                    <LogOut className="w-3.5 h-3.5 shrink-0" />
                     <span>Sign Out</span>
                   </button>
                 )}
               </div>
             </div>
           )}
+        </div>
+
+        {/* Persistent Footer with Easy-to-Find Single-Line Sign Out */}
+        <div className="px-6 py-3 border-t border-[#EAE5E0] bg-white flex items-center justify-between gap-3 shrink-0">
+          {confirmingSignOut ? (
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="text-xs text-rose-700 font-medium">Sign out now?</span>
+              <button
+                type="button"
+                onClick={async () => {
+                  await onSignOut();
+                  onClose();
+                }}
+                className="px-3 py-1.5 bg-rose-600 hover:bg-rose-700 text-white font-semibold text-xs rounded-xl shadow-xs transition-all flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <LogOut className="w-3.5 h-3.5 shrink-0" />
+                <span>Confirm Sign Out</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmingSignOut(false)}
+                className="px-2.5 py-1.5 bg-white hover:bg-[#FAF8F5] text-[#4A4553] border border-[#EAE5E0] text-xs font-medium rounded-xl transition-all whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                Cancel
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setConfirmingSignOut(true)}
+              className="px-3.5 py-1.5 bg-rose-50/70 hover:bg-rose-100/80 text-rose-600 border border-rose-200 font-semibold text-xs rounded-xl transition-all flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <LogOut className="w-3.5 h-3.5 shrink-0" />
+              <span>Sign Out</span>
+            </button>
+          )}
+
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-4 py-1.5 bg-[#FAF8F5] hover:bg-[#F0ECE6] text-[#4A4553] border border-[#EAE5E0] text-xs font-semibold rounded-xl transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              Done
+            </button>
+            {activeTab === 'profile' && (
+              <button
+                type="submit"
+                form="kith-profile-form"
+                disabled={isSavingProfile}
+                className="px-4 py-1.5 bg-[#8B7CF6] hover:bg-[#7C6BF5] text-white text-xs font-semibold rounded-xl transition-all shadow-xs flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
+              >
+                {isSavingProfile ? (
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <span>Save Profile</span>
+                )}
+              </button>
+            )}
+          </div>
         </div>
       </div>
     </div>

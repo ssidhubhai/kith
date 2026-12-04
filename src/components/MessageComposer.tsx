@@ -46,17 +46,13 @@ export const MessageComposer: React.FC<MessageComposerProps> = React.memo(({
   const [queuedUploads, setQueuedUploads] = useState<QueuedUpload[]>([]);
   const [showPicker, setShowPicker] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
-  const [isSubmitting, setIsSubmitting] = useState(false);
   const [composerNotice, setComposerNotice] = useState<string | null>(null);
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const isSubmittingRef = useRef(false);
   const prevConvIdRef = useRef(conversationId);
-  const suppressInputUntilRef = useRef<number>(0);
-  const draftTimerRef = useRef<NodeJS.Timeout | null>(null);
+  const draftTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // Clean up draft debouncer on unmount
   useEffect(() => {
     return () => {
       if (draftTimerRef.current) {
@@ -73,6 +69,7 @@ export const MessageComposer: React.FC<MessageComposerProps> = React.memo(({
       }
       prevConvIdRef.current = conversationId;
       setContent(draft || '');
+      setShowPicker(false);
       if (textareaRef.current) {
         textareaRef.current.style.height = 'auto';
       }
@@ -96,16 +93,8 @@ export const MessageComposer: React.FC<MessageComposerProps> = React.memo(({
   }, [composerNotice]);
 
   const handleContentChange = (val: string) => {
-    // Suppress mobile virtual keyboard ghost echo after submit
-    if (Date.now() < suppressInputUntilRef.current) {
-      if (textareaRef.current) {
-        textareaRef.current.value = '';
-      }
-      return;
-    }
     setContent(val);
 
-    // Debounce draft persistence so parent tree does not re-render on every keystroke
     if (draftTimerRef.current) {
       clearTimeout(draftTimerRef.current);
     }
@@ -113,7 +102,9 @@ export const MessageComposer: React.FC<MessageComposerProps> = React.memo(({
       onDraftChange?.(val);
     }, 300);
 
-    onTyping();
+    if (val.trim().length > 0) {
+      onTyping();
+    }
   };
 
   const handleFilesAdded = async (files: FileList | File[]) => {
@@ -202,7 +193,6 @@ export const MessageComposer: React.FC<MessageComposerProps> = React.memo(({
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === 'Enter' && !e.shiftKey) {
-      // Desktop: Enter sends message immediately; mobile: Enter creates a newline
       if (typeof window !== 'undefined' && window.innerWidth >= 768) {
         e.preventDefault();
         handleSubmit();
@@ -210,10 +200,8 @@ export const MessageComposer: React.FC<MessageComposerProps> = React.memo(({
     }
   };
 
-  const handleSubmit = async () => {
-    // Duplicate submission guard: synchronous lock
-    if (isSubmittingRef.current) return;
-
+  // Instant non-blocking submit: clears input & refocuses immediately, dispatches send asynchronously
+  const handleSubmit = () => {
     const trimmed = content.trim();
     const readyAttachments = queuedUploads
       .filter((u) => u.attachment && !u.error)
@@ -227,51 +215,40 @@ export const MessageComposer: React.FC<MessageComposerProps> = React.memo(({
 
     if (!trimmed && readyAttachments.length === 0) return;
 
-    isSubmittingRef.current = true;
-    setIsSubmitting(true);
-    setComposerNotice(null);
+    const replyId = replyingTo?.id || null;
 
-    try {
-      await onSendMessage(trimmed, replyingTo?.id, readyAttachments);
-
-      // Successful send:
-      // 1. Activate temporary input suppression window to ignore mobile virtual keyboard blur/predictive echo
-      suppressInputUntilRef.current = Date.now() + 500;
-      // 2. Clear content and draft
-      if (draftTimerRef.current) {
-        clearTimeout(draftTimerRef.current);
-      }
-      setContent('');
-      onDraftChange?.('');
-      // 3. Clear ready attachments
-      setQueuedUploads([]);
-      // 4. Reset replying state
-      if (replyingTo) onCancelReply();
-
-      // 5. Reset DOM textarea value and height
-      if (textareaRef.current) {
-        textareaRef.current.value = '';
-        textareaRef.current.style.height = 'auto';
-        if (typeof window !== 'undefined' && window.innerWidth >= 768) {
-          textareaRef.current.focus();
-        }
-      }
-    } catch (err: unknown) {
-      // Failed send: PRESERVE content and draft intact, display error notice
-      const errorMsg = err instanceof Error ? err.message : 'Message could not be sent. Please retry.';
-      setComposerNotice(errorMsg);
-    } finally {
-      isSubmittingRef.current = false;
-      setIsSubmitting(false);
+    // 1. Immediately clear input, draft, uploads, reply banner & refocus
+    if (draftTimerRef.current) {
+      clearTimeout(draftTimerRef.current);
+      draftTimerRef.current = null;
     }
+    setComposerNotice(null);
+    setContent('');
+    onDraftChange?.('');
+    setQueuedUploads([]);
+    if (replyingTo) onCancelReply();
+
+    if (textareaRef.current) {
+      textareaRef.current.value = '';
+      textareaRef.current.style.height = 'auto';
+      textareaRef.current.focus();
+    }
+
+    // 2. Fire optimistic send asynchronously in the background
+    Promise.resolve(onSendMessage(trimmed, replyId, readyAttachments)).catch((err: unknown) => {
+      const errorMsg =
+        err instanceof Error ? err.message : 'Message could not be sent. Please retry.';
+      setComposerNotice(errorMsg);
+    });
   };
 
   const handleSelectEmoji = (emoji: string) => {
     const updated = content + emoji;
     handleContentChange(updated);
+    textareaRef.current?.focus();
   };
 
-  const handleSelectGif = async (gifUrl: string, title: string) => {
+  const handleSelectGif = (gifUrl: string, title: string) => {
     const gifAttachment: Attachment = {
       id: crypto.randomUUID(),
       conversation_id: conversationId,
@@ -284,13 +261,13 @@ export const MessageComposer: React.FC<MessageComposerProps> = React.memo(({
       download_url: gifUrl
     };
 
-    try {
-      await onSendMessage('', replyingTo?.id, [gifAttachment]);
-      if (replyingTo) onCancelReply();
-    } catch (err: unknown) {
+    const replyId = replyingTo?.id || null;
+    if (replyingTo) onCancelReply();
+
+    Promise.resolve(onSendMessage('', replyId, [gifAttachment])).catch((err: unknown) => {
       const errorMsg = err instanceof Error ? err.message : 'Failed to send GIF.';
       setComposerNotice(errorMsg);
-    }
+    });
   };
 
   const hasContent = content.trim().length > 0 || queuedUploads.some((u) => u.attachment);
@@ -312,7 +289,7 @@ export const MessageComposer: React.FC<MessageComposerProps> = React.memo(({
         </div>
       )}
 
-      {/* Notice / Alert banner (Preserved when sending fails) */}
+      {/* Notice / Alert banner */}
       {composerNotice && (
         <div className="mb-2 px-3 py-1.5 bg-rose-50 border border-rose-200 rounded-xl flex items-center justify-between text-xs text-rose-700 animate-in fade-in duration-150">
           <div className="flex items-center gap-1.5">
@@ -400,13 +377,14 @@ export const MessageComposer: React.FC<MessageComposerProps> = React.memo(({
           onKeyDown={handleKeyDown}
           onPaste={handlePaste}
           rows={1}
+          aria-label="Message input"
           placeholder="Write a message... (Shift+Enter for newline)"
           className="w-full resize-none px-3.5 py-2.5 sm:px-4 sm:py-3 text-base sm:text-sm text-[#24212B] placeholder-[#A39E98] bg-transparent focus:outline-none min-h-[44px] max-h-36 leading-relaxed"
         />
 
         {/* Toolbar */}
         <div className="flex items-center justify-between px-2 py-1.5 sm:px-3 sm:py-2 border-t border-[#F4F0EA]">
-          <div className="flex items-center gap-1">
+          <div className="flex items-center gap-1 relative">
             {/* Attachment Button */}
             <input
               ref={fileInputRef}
@@ -430,16 +408,30 @@ export const MessageComposer: React.FC<MessageComposerProps> = React.memo(({
               <Paperclip className="w-4 h-4 sm:w-4.5 sm:h-4.5" />
             </button>
 
-            {/* Emoji & GIF Picker Button */}
-            <button
-              type="button"
-              onClick={() => setShowPicker(!showPicker)}
-              aria-label="Add emoji or GIF"
-              title="Emoji & GIF picker"
-              className="p-2 sm:p-1.5 min-w-[40px] min-h-[40px] sm:min-w-[36px] sm:min-h-[36px] flex items-center justify-center text-[#827D8B] hover:text-[#8B7CF6] hover:bg-[#F0ECFF] active:bg-[#EAE4FC] rounded-xl transition-colors cursor-pointer"
-            >
-              <Smile className="w-4 h-4 sm:w-4.5 sm:h-4.5" />
-            </button>
+            {/* Emoji & GIF Picker Button + Left-Anchored Popover */}
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setShowPicker((prev) => !prev)}
+                aria-label="Add emoji or GIF"
+                aria-expanded={showPicker}
+                title="Emoji & GIF picker"
+                className={`p-2 sm:p-1.5 min-w-[40px] min-h-[40px] sm:min-w-[36px] sm:min-h-[36px] flex items-center justify-center rounded-xl transition-colors cursor-pointer ${
+                  showPicker
+                    ? 'text-[#6D28D9] bg-[#F0ECFF]'
+                    : 'text-[#827D8B] hover:text-[#8B7CF6] hover:bg-[#F0ECFF] active:bg-[#EAE4FC]'
+                }`}
+              >
+                <Smile className="w-4 h-4 sm:w-4.5 sm:h-4.5" />
+              </button>
+
+              <EmojiGifPicker
+                isOpen={showPicker}
+                onClose={() => setShowPicker(false)}
+                onSelectEmoji={handleSelectEmoji}
+                onSelectGif={handleSelectGif}
+              />
+            </div>
           </div>
 
           <div className="flex items-center gap-2">
@@ -449,31 +441,17 @@ export const MessageComposer: React.FC<MessageComposerProps> = React.memo(({
             <button
               type="button"
               onClick={handleSubmit}
-              disabled={!hasContent || isSubmitting}
+              disabled={!hasContent}
               aria-label="Send message"
               className="min-h-[40px] min-w-[44px] sm:min-h-[36px] px-3.5 py-1.5 bg-[#8B7CF6] hover:bg-[#7868E8] active:bg-[#6D59D6] text-white text-xs font-semibold rounded-xl flex items-center justify-center gap-1.5 transition-all cursor-pointer shadow-xs disabled:opacity-30 disabled:cursor-not-allowed select-none"
               style={{ touchAction: 'manipulation' }}
             >
-              {isSubmitting ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <>
-                  <span>Send</span>
-                  <Send className="w-3.5 h-3.5" />
-                </>
-              )}
+              <span>Send</span>
+              <Send className="w-3.5 h-3.5" />
             </button>
           </div>
         </div>
       </div>
-
-      {/* Emoji & GIF Picker popover */}
-      <EmojiGifPicker
-        isOpen={showPicker}
-        onClose={() => setShowPicker(false)}
-        onSelectEmoji={handleSelectEmoji}
-        onSelectGif={handleSelectGif}
-      />
     </div>
   );
 });
